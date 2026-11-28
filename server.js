@@ -199,7 +199,19 @@ const server = http.createServer(async (req, res) => {
         res.end(data);
       });
     }
-    if (req.method === 'GET' && url.pathname === '/widget.js') {
+        if (req.method === 'GET' && (url.pathname === '/privacy' || url.pathname === '/privacy.html')) {
+          // Public privacy policy page (linked from the Wix Dev Center listing).
+          const privacyPath = path.join(__dirname, 'privacy.html');
+          return fs.readFile(privacyPath, (err, data) => {
+            if (err) return sendJson(res, 404, { error: 'Privacy policy not installed' });
+            res.writeHead(200, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Access-Control-Allow-Origin': '*'
+            });
+            res.end(data);
+          });
+        }
+          if (req.method === 'GET' && url.pathname === '/widget.js') {
       // The hosted widget script (Wix Custom Element script URL). The file
       // sits next to server.js in the repo/deployment root.
       const widgetPath = path.join(__dirname, 'reviews-widget-core.js');
