@@ -23,6 +23,20 @@
  * If window.FreshReviewsPopupConfig is set before this file loads, the
  * widget auto-mounts with that config (handy for a plain <script> embed).
  *
+ * Wix App Market usage: this same file is the Custom Element script for
+ * the app's Site Widget extension. At the bottom it registers the
+ * <fresh-reviews-popup> element, which reads its configuration from the
+ * element attributes the Wix editor sets from the app's settings panel
+ * (widget properties are bound to element attributes):
+ *
+ *   <fresh-reviews-popup place-id="ChIJ..." business-name="My Business">
+ *
+ * The reviews endpoint is derived from this script's own URL (the script
+ * is served by the app backend, next to /api/reviews); a data-api-base
+ * attribute on the element overrides the base URL. With no place-id set,
+ * the element renders a subtle placeholder in the editor and nothing on
+ * a published site.
+ *
  * Data contract: GET endpoint[?placeId=] must return JSON shaped like
  *   { name, rating, count, googleMapsUri, reviews: [
  *       { author, photo, rating, text, publishTime, relativeTime } ],
@@ -35,6 +49,16 @@
  */
 (function (global) {
   'use strict';
+
+  // Captured while this script is executing: the URL it was loaded from.
+  // The custom element below derives its API base from it, so the widget
+  // always talks to the backend that served the script.
+  var SCRIPT_SRC = '';
+  try {
+    if (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) {
+      SCRIPT_SRC = document.currentScript.src;
+    }
+  } catch (e) { /* leave empty; element falls back to page origin */ }
 
   var GOOGLE_G =
     '<svg viewBox="0 0 48 48" width="34" height="34" aria-hidden="true">' +
@@ -56,7 +80,12 @@
     colors: { primary: '#1B3A56', accent: '#5A8CB2', star: '#F68B1E' },
     corner: 'bottom-left',
     offset: 16,
-    zIndex: 2147483000
+    zIndex: 2147483000,
+    // Inline rendering (used by the <fresh-reviews-popup> element): the
+    // card renders in-flow inside `container` instead of as a
+    // fixed-position overlay appended to document.body.
+    inline: false,
+    container: null
   };
 
   function mergeConfig(user) {
@@ -165,10 +194,14 @@
       var reviewsUrl = reviewsUrlFor(data);
 
       host = document.createElement('div');
-      var side = cfg.corner === 'bottom-right' ? 'right' : 'left';
-      host.style.cssText =
-        'position:fixed;' + side + ':' + cfg.offset + 'px;bottom:' + cfg.offset + 'px;' +
-        'z-index:' + cfg.zIndex + ';max-width:calc(100vw - 24px);';
+      if (cfg.inline) {
+        host.style.cssText = 'display:block;width:100%;';
+      } else {
+        var side = cfg.corner === 'bottom-right' ? 'right' : 'left';
+        host.style.cssText =
+          'position:fixed;' + side + ':' + cfg.offset + 'px;bottom:' + cfg.offset + 'px;' +
+          'z-index:' + cfg.zIndex + ';max-width:calc(100vw - 24px);';
+      }
       var root = host.attachShadow({ mode: 'open' });
 
       var style = document.createElement('style');
@@ -179,6 +212,7 @@
       wrap.className = 'wrap';
       var card = document.createElement('div');
       card.className = 'card';
+      if (cfg.inline) card.style.width = '100%';
       wrap.appendChild(card);
 
       // Header / collapsed badge (always visible, acts as the toggle).
@@ -286,7 +320,7 @@
 
       card.appendChild(panel);
       root.appendChild(wrap);
-      document.body.appendChild(host);
+      (cfg.container || document.body).appendChild(host);
 
       head.addEventListener('click', function () {
         var open = card.classList.toggle('open');
@@ -342,7 +376,132 @@
     };
   }
 
-  global.FreshReviewsPopup = { mount: mount, version: '1.0.0' };
+  /* ------------------------------------------------------------------ *
+   * <fresh-reviews-popup> — the Wix Site Widget (Custom Element).
+   *
+   * Settings flow (per Wix's docs for self-managed site widgets): the
+   * app's settings panel writes widget properties with the Widget API's
+   * setProp(); Wix binds those properties to this element's attributes
+   * and persists them with the site, in the editor and on the published
+   * site alike. So the element simply reads its attributes:
+   *
+   *   place-id       Google Place ID chosen in the settings panel
+   *   business-name  that business's name (display/aria text)
+   *   data-api-base  optional override for the backend base URL
+   *
+   * and re-renders from attributeChangedCallback() when they change.
+   * ------------------------------------------------------------------ */
+
+  var ELEMENT_TAG = 'fresh-reviews-popup';
+  var OBSERVED_ATTRIBUTES = ['place-id', 'business-name', 'data-api-base', 'data-editor'];
+
+  function apiBaseFor(el) {
+    var override = el.getAttribute('data-api-base');
+    if (override) return override.replace(/\/+$/, '');
+    if (SCRIPT_SRC) {
+      try { return new URL(SCRIPT_SRC).origin; } catch (e) { /* fall through */ }
+    }
+    return window.location.origin;
+  }
+
+  // The element has no documented view-mode flag in the self-managed
+  // framework, so editor context is detected conservatively: an explicit
+  // data-editor="true" attribute, a ?frp-editor=1 marker on the frame
+  // URL, or a Wix editor domain as the frame's referrer. Anything else
+  // is treated as a published site, where an unconfigured widget must
+  // render nothing at all.
+  function isEditorContext(el) {
+    if (el.getAttribute('data-editor') === 'true') return true;
+    try {
+      var params = new URLSearchParams(window.location.search);
+      if (params.get('frp-editor') === '1') return true;
+      if (document.referrer) {
+        var refHost = new URL(document.referrer).hostname;
+        if (/(^|\.)(editor|studio)\.wix\.com$/.test(refHost)) return true;
+      }
+    } catch (e) { /* not editor context */ }
+    return false;
+  }
+
+  function defineElement() {
+    if (typeof window === 'undefined' || !window.customElements || !window.HTMLElement) return;
+    if (window.customElements.get(ELEMENT_TAG)) return;
+
+    class FreshReviewsPopupElement extends window.HTMLElement {
+      static get observedAttributes() { return OBSERVED_ATTRIBUTES; }
+
+      constructor() {
+        super();
+        this._shadow = this.attachShadow({ mode: 'open' });
+        this._handle = null;
+        this._renderQueued = false;
+      }
+
+      connectedCallback() { this._render(); }
+
+      disconnectedCallback() { this._teardown(); }
+
+      attributeChangedCallback() {
+        if (!this.isConnected || this._renderQueued) return;
+        this._renderQueued = true;
+        // Coalesce bursts (the panel writes place-id and business-name
+        // back to back) into a single re-render.
+        var self = this;
+        Promise.resolve().then(function () {
+          self._renderQueued = false;
+          if (self.isConnected) self._render();
+        });
+      }
+
+      _teardown() {
+        if (this._handle) {
+          try { this._handle.destroy(); } catch (e) { /* already gone */ }
+          this._handle = null;
+        }
+        this._shadow.innerHTML = '';
+      }
+
+      _render() {
+        this._teardown();
+        var placeId = this.getAttribute('place-id');
+        if (!placeId) {
+          if (isEditorContext(this)) this._renderPlaceholder();
+          return;
+        }
+        var mountPoint = document.createElement('div');
+        this._shadow.appendChild(mountPoint);
+        this._handle = mount({
+          endpoint: apiBaseFor(this) + '/api/reviews',
+          placeId: placeId,
+          businessName: this.getAttribute('business-name') || '',
+          inline: true,
+          container: mountPoint
+        });
+      }
+
+      _renderPlaceholder() {
+        var box = document.createElement('div');
+        box.setAttribute('role', 'note');
+        box.style.cssText =
+          'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;' +
+          'border:1.5px dashed #b9c2cc;border-radius:12px;padding:18px 16px;color:#445;' +
+          'background:rgba(127,127,127,.06);font-size:14px;line-height:1.5;text-align:center;';
+        box.innerHTML =
+          '<strong style="display:block;font-size:15px;margin-bottom:4px;">Fresh Reviews Popup</strong>' +
+          'Choose your business in this widget\u2019s <strong>Settings</strong> ' +
+          'to show your Google reviews here.';
+        this._shadow.appendChild(box);
+      }
+    }
+
+    window.customElements.define(ELEMENT_TAG, FreshReviewsPopupElement);
+  }
+
+  global.FreshReviewsPopup = { mount: mount, version: '1.0.0', registerElement: defineElement };
+
+  // Register immediately: in the Wix app this file IS the widget script,
+  // and plain <script> embeds are unaffected (they never use the tag).
+  defineElement();
 
   // Auto-boot for plain <script> embeds that set a global config first.
   if (global.FreshReviewsPopupConfig) {

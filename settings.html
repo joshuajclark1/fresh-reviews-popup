@@ -11,12 +11,27 @@
   shows: type a business name, search (backed by /api/places/search on
   this same service), click the right result.
 
-  Standalone behaviour: the choice is kept in this browser's local
-  storage and the Place ID is shown so it can be copied wherever the
-  widget is configured. When this page runs inside the Wix app settings
-  panel, the app framework passes the selection to the widget; that
-  wiring ships with the app scaffold and does not change this page's
-  search flow.
+  How the choice reaches the widget (Wix's documented flow for
+  self-managed site widgets): this page runs as an iframe inside the
+  Wix editor. It uses the Wix JavaScript SDK (@wix/sdk with the
+  @wix/editor host) and the Widget API: widget.setProp('place-id', ...)
+  and widget.setProp('business-name', ...). Wix binds widget properties
+  to the <fresh-reviews-popup> element's attributes and persists them
+  with the site, so the element reads the same attributes in the editor
+  and on the published site. Writes are serialized (await each setProp,
+  confirm with getProp) as Wix's docs require.
+
+  The panel also reports the selection to the backend
+  (POST /api/instances/config, via the SDK client's fetchWithAuth) so
+  the app-removed webhook can purge that business's cached reviews when
+  the app is uninstalled, as the privacy policy promises. That call is
+  best-effort bookkeeping; the widget itself depends only on the props.
+
+  Opened outside the Wix editor (no SDK host), the page runs in a
+  standalone preview mode: search still works, and the choice is kept
+  in this browser's local storage purely as a panel-local convenience
+  so the page can be tried out. Local storage is never the source of
+  truth for the widget.
 -->
 <style>
   :root { color-scheme: light dark; }
@@ -28,6 +43,11 @@
   main { max-width: 520px; margin: 0 auto; }
   h1 { font-size: 20px; margin: 0 0 4px; }
   p.sub { margin: 0 0 20px; opacity: .75; font-size: 14px; }
+  #mode {
+    display: none; font-size: 13.5px; border: 1px solid #d8b25c;
+    background: rgba(216,178,92,.14); border-radius: 10px;
+    padding: 10px 12px; margin: 0 0 16px;
+  }
   label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 6px; }
   .row { display: flex; gap: 8px; }
   input[type="search"] {
@@ -64,6 +84,7 @@
 <main>
   <h1>Fresh Reviews Popup</h1>
   <p class="sub">Choose the business whose Google reviews this site will show.</p>
+  <p id="mode" role="note"></p>
 
   <label for="q">Search for your business</label>
   <div class="row">
@@ -82,11 +103,11 @@
   </section>
 </main>
 
-<script>
-(function () {
+<script type="module">
   var q = document.getElementById('q');
   var go = document.getElementById('go');
   var status = document.getElementById('status');
+  var mode = document.getElementById('mode');
   var results = document.getElementById('results');
   var selected = document.getElementById('selected');
   var selName = document.getElementById('selName');
@@ -94,12 +115,70 @@
   var selId = document.getElementById('selId');
   var copy = document.getElementById('copy');
 
+  // Wix Widget API handle + SDK client, set by initWix() when this page
+  // runs inside the Wix editor. Both stay null in standalone preview mode.
+  var widgetApi = null;
+  var wixClient = null;
+
   function showSelected(place) {
     selName.textContent = place.name || '';
     selAddr.textContent = place.address || '';
     selId.textContent = place.placeId || '';
     selected.style.display = 'block';
+  }
+
+  function rememberLocal(place) {
+    // Panel-local convenience only (standalone preview prefill). Never
+    // the source of truth: inside Wix, the props below are.
     try { localStorage.setItem('frp.selectedPlace', JSON.stringify(place)); } catch (e) {}
+  }
+
+  // Best-effort bookkeeping: tell our backend which business this app
+  // instance picked, so an app-removed webhook can purge its cached
+  // reviews. Uses the SDK client's fetchWithAuth so the backend can
+  // identify the app instance from the Wix access token (Wix does not
+  // expose the instanceId to frontend code directly).
+  function reportConfig(place) {
+    try {
+      var payload = JSON.stringify({ placeId: place.placeId, businessName: place.name || '' });
+      var url = new URL('/api/instances/config', window.location.origin).toString();
+      if (wixClient && typeof wixClient.fetchWithAuth === 'function') {
+        wixClient.fetchWithAuth(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload
+        }).catch(function () {});
+      }
+    } catch (e) { /* bookkeeping must never break the panel */ }
+  }
+
+  // Persist the selection as widget properties. Wix binds properties to
+  // the custom element's attributes and stores them with the site.
+  // Writes are serialized per Wix's guidance: await each setProp, then
+  // confirm the value with getProp before writing the next property.
+  async function saveToWix(place) {
+    status.textContent = 'Saving…';
+    await widgetApi.setProp('place-id', place.placeId);
+    var checkId = await widgetApi.getProp('place-id');
+    if (checkId !== place.placeId) throw new Error('place-id did not stick');
+    await widgetApi.setProp('business-name', place.name || '');
+    await widgetApi.getProp('business-name');
+    status.textContent = 'Saved. The popup on your site now shows reviews for ' + (place.name || 'this business') + '.';
+    reportConfig(place);
+  }
+
+  async function select(place) {
+    showSelected(place);
+    if (widgetApi) {
+      try {
+        await saveToWix(place);
+      } catch (e) {
+        status.textContent = 'Could not save to your site. Please try again.';
+      }
+    } else {
+      rememberLocal(place);
+      status.textContent = 'Selected. (Preview mode: open Settings from the widget in the Wix editor to save this to your site.)';
+    }
   }
 
   function search() {
@@ -118,10 +197,7 @@
           var n = document.createElement('div'); n.className = 'name'; n.textContent = place.name || '';
           var a = document.createElement('div'); a.className = 'addr'; a.textContent = place.address || '';
           li.appendChild(n); li.appendChild(a);
-          li.addEventListener('click', function () {
-            showSelected(place);
-            status.textContent = 'Selected. The popup will show reviews for this business.';
-          });
+          li.addEventListener('click', function () { select(place); });
           results.appendChild(li);
         });
       })
@@ -136,11 +212,51 @@
     setTimeout(function () { copy.textContent = 'Copy Place ID'; }, 1500);
   });
 
-  try {
-    var saved = localStorage.getItem('frp.selectedPlace');
-    if (saved) showSelected(JSON.parse(saved));
-  } catch (e) {}
-})();
+  // Initialize the Wix SDK: createClient from @wix/sdk, hosted by the
+  // editor (@wix/editor), with the Widget API module. The packages are
+  // loaded as ES modules from the jsDelivr CDN because this panel is a
+  // zero-build static page; pin exact versions after the first live
+  // verification in the editor.
+  async function initWix() {
+    var sdk = await import('https://cdn.jsdelivr.net/npm/@wix/sdk/+esm');
+    var editorModule = await import('https://cdn.jsdelivr.net/npm/@wix/editor/+esm');
+    var client = sdk.createClient({
+      auth: editorModule.editor.auth(),
+      host: editorModule.editor.host(),
+      modules: { widget: editorModule.widget }
+    });
+    var api = (client && client.widget && typeof client.widget.setProp === 'function')
+      ? client.widget
+      : (editorModule.widget && typeof editorModule.widget.setProp === 'function'
+        ? editorModule.widget
+        : null);
+    if (!api) throw new Error('Widget API unavailable');
+    // A getProp round-trip proves the editor host is really connected;
+    // outside the editor it rejects or never resolves.
+    var currentPlaceId = await Promise.race([
+      api.getProp('place-id'),
+      new Promise(function (_, reject) { setTimeout(function () { reject(new Error('timeout')); }, 6000); })
+    ]);
+    widgetApi = api;
+    wixClient = client;
+    var currentName = '';
+    try { currentName = await api.getProp('business-name'); } catch (e) {}
+    if (currentPlaceId) {
+      showSelected({ placeId: currentPlaceId, name: currentName || '', address: '' });
+      status.textContent = 'This site is set to show reviews for ' + (currentName || 'the business below') + '. Search to change it.';
+    }
+  }
+
+  function standaloneMode() {
+    mode.style.display = 'block';
+    mode.textContent = 'You are viewing this panel outside the Wix editor, so choices here are not saved to a site. Open the widget\u2019s Settings in the editor to connect your business.';
+    try {
+      var saved = localStorage.getItem('frp.selectedPlace');
+      if (saved) showSelected(JSON.parse(saved));
+    } catch (e) {}
+  }
+
+  initWix().catch(function () { standaloneMode(); });
 </script>
 </body>
 </html>
